@@ -1,4 +1,5 @@
-import fuzz.Fuzz
+import star.Fuzz
+import star.Star
 import Brute
 import Dimacs
 import Model
@@ -8,7 +9,7 @@ import Solver
 FuzzSolver :: [].{
     max_vars = 8.U64
 
-    suite = Fuzz.suite([batch, incremental, variable_growth])
+    suite = Star.suite([batch, incremental, variable_growth])
 
     # Fixed-width clauses keep search inputs interesting. Independent lengths for
     # the clauses and assumption steps also exercise empty formulas and queries.
@@ -126,7 +127,7 @@ FuzzSolver :: [].{
         generator: Fuzz.u64_in(1, 1024),
         test!: |count| {
             if count == 0 or count > 1024 { return Fuzz.reject }
-            measured = Fuzz.measure!("new-var", || {
+            measured = Star.measure!("new-var", || {
                 var $state = Rocsat.new({})
                 for i in (0.U64).until(count) {
                     (next, id) = Rocsat.new_var($state) ?? crash "valid variable request failed"
