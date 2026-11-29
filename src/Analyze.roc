@@ -126,6 +126,7 @@ Analyze :: [].{
     minimize = |arena, trail, trail_lim, level, reason, seen, source_clear, learnt| {
         var $seen = seen
         var $min_clear = []
+        var $stack = []
         var $levels = 0
         var $i = 1
         while $i < learnt.len() {
@@ -141,9 +142,10 @@ Analyze :: [].{
             if r == Core.none {
                 $kept = $kept.append(q)
             } else {
-                (seen1, clear1, redundant) = lit_redundant(arena, level, reason, $seen, $min_clear, q, $levels)
+                (seen1, clear1, stack1, redundant) = lit_redundant(arena, level, reason, $seen, $min_clear, $stack, q, $levels)
                 $seen = seen1
                 $min_clear = clear1
+                $stack = stack1
                 if !redundant { $kept = $kept.append(q) }
             }
             $i = $i + 1
@@ -180,15 +182,17 @@ Analyze :: [].{
 
     # A candidate is redundant when the transitive closure of its reason contains only source
     # variables, root assignments, or reasoned variables from levels represented in the clause.
-    lit_redundant : List(U32), List(U32), List(U32), List(U8), List(U32), U32, U32 -> (List(U8), List(U32), Bool)
-    lit_redundant = |arena, level, reason, seen, min_clear, candidate, abstract_levels| {
+    # `stack` is scratch storage reused across candidates; only its first `depth` slots are live.
+    lit_redundant : List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), U32, U32 -> (List(U8), List(U32), List(U32), Bool)
+    lit_redundant = |arena, level, reason, seen, min_clear, stack, candidate, abstract_levels| {
         var $seen = seen
         var $min_clear = min_clear
         top = min_clear.len()
-        var $stack = [candidate]
+        var $stack = put_or_append(stack, 0, candidate)
+        var $depth = 1
         var $i = 0
         var $redundant = Bool.True
-        while $i < $stack.len() and $redundant {
+        while $i < $depth and $redundant {
             p = $stack.get($i) ?? 0
             $i = $i + 1
             c = reason.get(p.shr_wrap(1).to_u64()) ?? Core.none
@@ -205,7 +209,8 @@ Analyze :: [].{
                     if r != Core.none and abstract_level(lv).bitwise_and(abstract_levels) != 0 {
                         $seen = Core.put($seen, v, 1)
                         $min_clear = $min_clear.append(v.to_u32_wrap())
-                        $stack = $stack.append(q)
+                        $stack = put_or_append($stack, $depth, q)
+                        $depth = $depth + 1
                     } else {
                         $redundant = Bool.False
                     }
@@ -220,8 +225,11 @@ Analyze :: [].{
                 $j = $j + 1
             }
         }
-        ($seen, $min_clear, $redundant)
+        ($seen, $min_clear, $stack, $redundant)
     }
+
+    put_or_append : List(U32), U64, U32 -> List(U32)
+    put_or_append = |list, i, x| if i < list.len() { Core.put(list, i, x) } else { list.append(x) }
 
     abstract_level : U32 -> U32
     abstract_level = |lv| (1.U32).shl_wrap(lv.bitwise_and(31).to_u8_wrap())

@@ -33,13 +33,17 @@ Propagate :: [].{
             nw = ($wlen.get(pu) ?? 0).to_u64()
             var $i = 0
             var $j = 0
+            # Kept watchers move down to `j`; while none has been dropped (`j + 1 == i` after the
+            # increment) the entry is already in place, so only a changed blocker is written.
             while $i < nw {
                 blocker = $pool.get(base + 2 * $i) ?? 0
                 c = $pool.get(base + 2 * $i + 1) ?? 0
                 $i = $i + 1
                 if ($value.get(blocker.to_u64()) ?? 0) == Model.true_val {
-                    $pool = Core.put($pool, base + 2 * $j, blocker)
-                    $pool = Core.put($pool, base + 2 * $j + 1, c)
+                    if $j + 1 != $i {
+                        $pool = Core.put($pool, base + 2 * $j, blocker)
+                        $pool = Core.put($pool, base + 2 * $j + 1, c)
+                    }
                     $j = $j + 1
                 } else {
                     cu = c.to_u64()
@@ -55,7 +59,9 @@ Propagate :: [].{
                         }
                     if first != blocker and ($value.get(first.to_u64()) ?? 0) == Model.true_val {
                         $pool = Core.put($pool, base + 2 * $j, first)
-                        $pool = Core.put($pool, base + 2 * $j + 1, c)
+                        if $j + 1 != $i {
+                            $pool = Core.put($pool, base + 2 * $j + 1, c)
+                        }
                         $j = $j + 1
                     } else {
                         end = cu + 2 + Core.clause_size($arena.get(cu) ?? 0)
@@ -74,7 +80,9 @@ Propagate :: [].{
                             $wcap = wcap1
                         } else {
                             $pool = Core.put($pool, base + 2 * $j, first)
-                            $pool = Core.put($pool, base + 2 * $j + 1, c)
+                            if $j + 1 != $i {
+                                $pool = Core.put($pool, base + 2 * $j + 1, c)
+                            }
                             $j = $j + 1
                             if ($value.get(first.to_u64()) ?? 0) == Model.false_val {
                                 $confl = c
