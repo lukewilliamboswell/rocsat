@@ -128,36 +128,42 @@ Rocsat :: [].{
         if requested <= old {
             st
         } else {
+            # Unpacked first: extending a list read from the record copies it whenever the
+            # compiler keeps the record alive across the update (see `Core`).
+            { arena, pool, wofs, wlen, wcap, value: old_value, level, reason, trail, trail_lim, seen, activity: old_activity, heap: old_heap, hpos: old_hpos, phase: old_phase, search, stats: counters, proof } = st
             extra = requested - old
             lits_extra = 2 * extra
-            activity = extend(st.activity, 0, extra)
-            heap0 = extend(st.heap, 0, extra)
-            hpos0 = extend(st.hpos, Branch.absent, extra)
-            phase0 = extend(st.phase, 1, extra)
+            activity = extend(old_activity, 0, extra)
+            heap0 = extend(old_heap, 0, extra)
+            hpos0 = extend(old_hpos, Branch.absent, extra)
+            phase0 = extend(old_phase, 1, extra)
             var $new_trail = List.with_capacity(extra)
             var $v = old
             while $v < requested {
                 $new_trail = $new_trail.append((2 * $v + 1).to_u32_wrap())
                 $v = $v + 1
             }
-            (heap, hpos, phase, heap_len) = Branch.backtrack(activity, heap0, hpos0, st.search.heap_len, phase0, $new_trail, 0, extra)
-            trail_lim = if st.trail_lim.len() < requested { extend(st.trail_lim, 0, requested - st.trail_lim.len()) } else { st.trail_lim }
+            (heap, hpos, phase, heap_len) = Branch.backtrack(activity, heap0, hpos0, search.heap_len, phase0, $new_trail, 0, extra)
+            lim_len = trail_lim.len()
             {
-                ..st,
-                wofs: extend(st.wofs, 0, lits_extra),
-                wlen: extend(st.wlen, 0, lits_extra),
-                wcap: extend(st.wcap, 0, lits_extra),
-                value: extend(st.value, Model.unassigned, lits_extra),
-                level: extend(st.level, 0, extra),
-                reason: extend(st.reason, Core.none, extra),
-                trail: extend(st.trail, 0, extra),
-                trail_lim,
-                seen: extend(st.seen, 0, extra),
+                arena,
+                pool,
+                wofs: extend(wofs, 0, lits_extra),
+                wlen: extend(wlen, 0, lits_extra),
+                wcap: extend(wcap, 0, lits_extra),
+                value: extend(old_value, Model.unassigned, lits_extra),
+                level: extend(level, 0, extra),
+                reason: extend(reason, Core.none, extra),
+                trail: extend(trail, 0, extra),
+                trail_lim: if lim_len < requested { extend(trail_lim, 0, requested - lim_len) } else { trail_lim },
+                seen: extend(seen, 0, extra),
                 activity,
                 heap,
                 hpos,
                 phase,
-                search: { ..st.search, heap_len },
+                search: { ..search, heap_len },
+                stats: counters,
+                proof,
             }
         }
     }

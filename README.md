@@ -68,8 +68,9 @@ src/rocsat solve /tmp/unsat.cnf /tmp/unsat.drat
     make api-check     # build and run examples/api-consumer.roc as a separate application
     make source-check  # CI gate: source tests, harness tests, API consumer, build, version
     make check         # source/API tests, DRAT and incremental regression, 30 s CLI fuzz
-    make fuzz-check    # run the declared roc-fuzz examples and allocation budgets
-    make fuzz-run      # explore each roc-fuzz target for FUZZ_SECONDS (default 30)
+    make fuzz-check    # run the declared roc-star fuzz examples and allocation budgets
+    make fuzz-run      # explore each roc-star fuzz target for FUZZ_SECONDS (default 30)
+    make bench         # measure the roc-star Bench workloads (BENCH_ARGS passes options)
     make canary        # timing canary: ns/clause on a 2 M contradictory implication chain
     make perf-smoke    # 40 serial representatives, 2 s cap, JSON under bench/out/
     make perf-diverse  # 112 serial representatives, 10 s cap, JSON under bench/out/
@@ -84,11 +85,13 @@ SAT-competition `s`/`v` lines, and exits 10 (SAT) / 20 (UNSAT).
 
 ## Fuzz suites
 
-`src/fuzz.roc` groups the solver and DIMACS suites with roc-fuzz 0.7.0. The solver suite checks
+`src/fuzz.roc` groups the solver and DIMACS suites on the
+[roc-star](https://github.com/lukewilliamboswell/roc-star) platform. The solver suite checks
 batch and incremental results against brute force, including models and failed-assumption cores,
 and checks allocation growth for repeated `new_var` calls. The DIMACS suite covers round trips,
 arbitrary body bytes, and the parser's allocation budget for overstated clause counts.
-[roc-fuzz 0.7.0 release](https://github.com/lukewilliamboswell/roc-fuzz/releases/tag/0.7.0)
+roc-star has no release yet, so `src/fuzz.roc` and `src/bench.roc` name the platform by path: a
+roc-star checkout in `roc-fuzz/` beside this repository, with its host library built.
 
 ```sh
 make fuzz-build
@@ -97,8 +100,30 @@ make fuzz-build
 ```
 
 The suites run on Apple Silicon macOS and Linux x86-64. The runner keeps corpora and reports
-under `.roc-fuzz/` by default. Use the same target name with `show` and `replay` to inspect or
+under `.roc-star/` by default. Use the same target name with `show` and `replay` to inspect or
 rerun a saved input. The existing `make fuzz` also checks against PySAT and verifies DRAT proofs.
+
+## Bench workloads
+
+`src/bench.roc` measures the solver with roc-star's `bench` command. Each sized workload solves
+one formula family at several sizes, chosen so that the expected growth is known: implication
+chains and single-sign clauses are linear, adder and comparator miters are quadratic because
+the number of decisions is, and pigeonhole, multiplier miters, semiprime factoring and random
+3-SAT at or above the threshold grow exponentially. Other workloads cover the DIMACS parser, clause-by-clause and
+assumption-based incremental use, `new_var`, and DRAT proof output; scenarios parse and solve
+CNF files from `tests/edge`. `src/Families.roc` holds the generators; `roc test src/bench.roc`
+runs their tests.
+
+```sh
+make bench                                   # every workload; report under .roc-star/bench
+make bench BENCH_ARGS="'pigeonhole n+1 into n (UNSAT)' --agent"
+.roc-cache/rocsat-bench --list-targets       # workload names, after make bench-build
+```
+
+`bench` reports retired instructions, time and allocations per case, how each grows with the
+size, and which functions carry the growth. Compare instructions before and after a change;
+time varies with machine load. The figures describe solver work only: each `run` loads a formula
+that `setup` built into a fresh solver.
 
 ## Incremental API
 
