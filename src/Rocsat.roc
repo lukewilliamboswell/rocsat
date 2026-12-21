@@ -7,6 +7,7 @@ import Branch
 import Model
 import Dimacs
 import Brute
+import Lrat
 
 Rocsat :: [].{
     State : { engine : Core.State, final : List(U32) }
@@ -25,6 +26,15 @@ Rocsat :: [].{
     # clause only once the clauses are refuted without assumptions.
     new_with_proof : {} -> State
     new_with_proof = |{}| { engine: Solver.new(0, Bool.True), final: [] }
+
+    # A state that records a Binary LRAT proof for `lrat_proof_bytes`, capped at 64 MiB.
+    new_with_lrat_proof : {} -> State
+    new_with_lrat_proof = |{}| { engine: Solver.new_lrat(0, Lrat.default_max_bytes), final: [] }
+
+    # A state that records a Binary LRAT proof capped at `max_proof_bytes`; exceeding the cap sets
+    # an internal overflow flag so `lrat_proof_bytes` returns `Err(ProofTooLarge)` instead of OOM.
+    new_with_lrat_proof_capped : U64 -> State
+    new_with_lrat_proof_capped = |max_proof_bytes| { engine: Solver.new_lrat(0, max_proof_bytes), final: [] }
 
     from_cnf : Dimacs.Cnf, Bool -> State
     from_cnf = |cnf, proof_on| { engine: Solver.from_cnf(cnf, proof_on), final: [] }
@@ -172,7 +182,23 @@ Rocsat :: [].{
     stats = |st| Solver.stats(st.engine)
 
     proof_bytes : State -> List(U8)
-    proof_bytes = |st| st.engine.proof.bytes
+    proof_bytes = |st| if st.engine.proof.format == Drat { st.engine.proof.bytes } else { [] }
+
+    lrat_proof_bytes : State -> Try(List(U8), [ProofTooLarge])
+    lrat_proof_bytes = |st| {
+        if st.engine.proof.format == BinaryLrat {
+            if st.engine.proof.overflowed {
+                Err(ProofTooLarge)
+            } else {
+                Ok(st.engine.proof.bytes)
+            }
+        } else {
+            Ok([])
+        }
+    }
+
+    proof_format : State -> [None, Drat, BinaryLrat]
+    proof_format = |st| st.engine.proof.format
 
     decode : I32 -> Try({ lit : U32, num_vars : U64 }, Error)
     decode = |signed| {
@@ -228,6 +254,17 @@ Rocsat :: [].{
             }
             (heap, hpos, phase, heap_len) = Branch.backtrack(activity, heap0, hpos0, st.search.heap_len, phase0, $new_trail, 0, extra)
             trail_lim = if st.trail_lim.len() < requested { extend(st.trail_lim, 0, requested - st.trail_lim.len()) } else { st.trail_lim }
+            proof =
+                if st.proof.format == BinaryLrat {
+                    {
+                        ..st.proof,
+                        unit_id: extend(st.proof.unit_id, 0, extra),
+                        unit_sign: extend(st.proof.unit_sign, 0, extra),
+                        marks: extend(st.proof.marks, 0, extra),
+                    }
+                } else {
+                    st.proof
+                }
             {
                 ..st,
                 wofs: extend(st.wofs, 0, lits_extra),
@@ -244,6 +281,7 @@ Rocsat :: [].{
                 hpos,
                 phase,
                 search: { ..st.search, heap_len },
+                proof,
             }
         }
     }
@@ -530,4 +568,26 @@ expect {
     proof = Rocsat.proof_bytes(refuted)
     early == Unknown and answer == Unsat and Rocsat.proof_bytes(cut).is_empty()
     and proof.take_last(3) == "\n0\n".to_utf8() and Rocsat.proof_bytes(silent).is_empty()
+}
+
+# Binary LRAT API reports its active format, enforces byte caps without aborting, leaves legacy
+# `proof_bytes` empty, and matches uncertified search counters on PHP(4,3).
+expect {
+    php = pigeons(3)
+    (plain_st, plain_r, plain_c) = ask(Rocsat.add_clauses(Rocsat.new({}), php) ?? Rocsat.new({}), [], [], U64.highest)
+    (lrat_st, lrat_r, lrat_c) = ask(Rocsat.add_clauses(Rocsat.new_with_lrat_proof({}), php) ?? Rocsat.new({}), [], [], U64.highest)
+    (cap_st, cap_r, _) = ask(Rocsat.add_clauses(Rocsat.new_with_lrat_proof_capped(4), php) ?? Rocsat.new({}), [], [], U64.highest)
+    lrat_bytes = Rocsat.lrat_proof_bytes(lrat_st) ?? []
+    Rocsat.proof_format(plain_st) == None
+    and Rocsat.proof_format(Rocsat.new_with_proof({})) == Drat
+    and Rocsat.proof_format(lrat_st) == BinaryLrat
+    and plain_r == Unsat and lrat_r == Unsat and cap_r == Unsat
+    and lrat_c.conflicts == plain_c.conflicts
+    and lrat_c.decisions == plain_c.decisions
+    and lrat_c.propagations == plain_c.propagations
+    and lrat_c.restarts == plain_c.restarts
+    and Rocsat.proof_bytes(lrat_st).is_empty()
+    and Rocsat.lrat_proof_bytes(plain_st) == Ok([])
+    and !lrat_bytes.is_empty()
+    and Rocsat.lrat_proof_bytes(cap_st) == Err(ProofTooLarge)
 }

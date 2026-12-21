@@ -1,9 +1,10 @@
 # Solver state and the data-structure layer: clause arena, pooled watch lists, trail.
 #
 # Literals are `2*var + sign` (`lit ^ 1` negates); a clause reference `cref` is its offset in the
-# arena, with `arena[0]` reserved so `cref = 0` means none. Clause layout: `[header, meta,
+# arena, with `arena[0]` reserved so `cref = 0` means none. Clause layout: `[header, meta, cid,
 # lits...]`, header bits 0..27 = size, bit 28 = learnt, bit 29 = deleted; meta bits 0..7 =
-# saturating LBD and bits 8..9 = use age. The two watched literals
+# saturating LBD and bits 8..9 = use age; `cid` is the Binary LRAT clause ID (0 when unused), so
+# `Reduce.compact` relocates clause IDs verbatim without a parallel table. The two watched literals
 # are the first two. Watch lists (scheme A): every literal owns a block of `wcap` two-word entries
 # `[blocker, cref]` at `pool[wofs..]`, relocated to the end of the pool with doubled capacity when
 # full; `pool[0..7]` is a reusable zero seed, real blocks start after it, and `wofs = 0` means no
@@ -24,6 +25,7 @@
 # go through `put`, `put_u8`, and `put_f64`.
 
 import Model
+import Lrat
 
 Core :: [].{
     State : {
@@ -56,7 +58,24 @@ Core :: [].{
     Stats : { conflicts : U64, decisions : U64, propagations : U64, restarts : U64, reductions : U64, collections : U64, simplifications : U64, simplified_clauses : U64, simplified_literals : U64, deleted_clauses : U64, learnt_literals_before : U64, learnt_literals_after : U64 }
 
     # `traced` = number of level-0 trail literals already emitted as unit lemmas.
-    Proof : { on : Bool, bytes : List(U8), traced : U64 }
+    # For `BinaryLrat`, `unit_id[v]` stores the permanent clause ID proving variable `v` at level 0
+    # (0 when unassigned at level 0; high bit set while deferred during original-clause ingestion),
+    # `unit_sign[v]` stores its polarity, `marks`/`epoch` deduplicate hint IDs and drive
+    # minimization DFS, and `deferred` buffers level-0 events until all originals get `1..num_orig`.
+    Proof : {
+        format : Lrat.Format,
+        bytes : List(U8),
+        traced : U64,
+        max_bytes : U64,
+        overflowed : Bool,
+        next_cid : U32,
+        orig_done : Bool,
+        unit_id : List(U32),
+        unit_sign : List(U8),
+        marks : List(U32),
+        epoch : U32,
+        deferred : List(Lrat.Deferred),
+    }
 
     none : U32
     none = 0
@@ -103,7 +122,20 @@ Core :: [].{
             phase: List.repeat(1, n),
             search: { trail_len: 0, dl: 0, qhead: 0, heap_len: n, var_inc: 1.0, simplified: 0, ok: Bool.True },
             stats: { conflicts: 0, decisions: 0, propagations: 0, restarts: 0, reductions: 0, collections: 0, simplifications: 0, simplified_clauses: 0, simplified_literals: 0, deleted_clauses: 0, learnt_literals_before: 0, learnt_literals_after: 0 },
-            proof: { on: Bool.False, bytes: [], traced: 0 },
+            proof: {
+                format: None,
+                bytes: [],
+                traced: 0,
+                max_bytes: 0,
+                overflowed: Bool.False,
+                next_cid: 1,
+                orig_done: Bool.False,
+                unit_id: [],
+                unit_sign: [],
+                marks: [],
+                epoch: 2,
+                deferred: [],
+            },
         }
     }
 
@@ -133,6 +165,9 @@ Core :: [].{
     clause_size : U32 -> U64
     clause_size = |header| header.bitwise_and(size_mask).to_u64()
 
+    clause_cid : List(U32), U32 -> U32
+    clause_cid = |arena, cref| arena.get(cref.to_u64() + 2) ?? 0
+
     clause_lits : List(U32), U32 -> List(U32)
     clause_lits = |arena, cref| {
         c = cref.to_u64()
@@ -140,7 +175,7 @@ Core :: [].{
         var $lits = List.with_capacity(size)
         var $i = 0
         while $i < size {
-            $lits = $lits.append(arena.get(c + 2 + $i) ?? 0)
+            $lits = $lits.append(arena.get(c + 3 + $i) ?? 0)
             $i = $i + 1
         }
         $lits
@@ -176,12 +211,15 @@ Core :: [].{
     # Appends a clause of size >= 2 to the arena and returns its cref. Learned clauses store
     # saturating LBD in meta bits 0..7 and start with one use in bits 8..9.
     alloc : List(U32), List(U32), Bool, U32 -> (List(U32), U32)
-    alloc = |arena, lits, learnt, glue| {
+    alloc = |arena, lits, learnt, glue| alloc_with_cid(arena, lits, learnt, glue, 0)
+
+    alloc_with_cid : List(U32), List(U32), Bool, U32, U32 -> (List(U32), U32)
+    alloc_with_cid = |arena, lits, learnt, glue, cid| {
         expect lits.len() >= 2
         cref = arena.len().to_u32_wrap()
         header = lits.len().to_u32_wrap().bitwise_or(if learnt { learnt_bit } else { 0 })
         meta = if learnt { glue.min(255).bitwise_or(0x00000100) } else { 0 }
-        (arena.append(header).append(meta).concat(lits), cref)
+        (arena.append(header).append(meta).append(cid).concat(lits), cref)
     }
 
     clause_glue : U32 -> U32
@@ -252,8 +290,11 @@ Core :: [].{
 
     # Stores a clause of size >= 2 in the arena and watches its first two literals.
     learn : List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), Bool, U32 -> (List(U32), List(U32), List(U32), List(U32), List(U32), U32)
-    learn = |arena, pool, wofs, wlen, wcap, lits, learnt, glue| {
-        (arena1, cref) = alloc(arena, lits, learnt, glue)
+    learn = |arena, pool, wofs, wlen, wcap, lits, learnt, glue| learn_with_cid(arena, pool, wofs, wlen, wcap, lits, learnt, glue, 0)
+
+    learn_with_cid : List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), Bool, U32, U32 -> (List(U32), List(U32), List(U32), List(U32), List(U32), U32)
+    learn_with_cid = |arena, pool, wofs, wlen, wcap, lits, learnt, glue, cid| {
+        (arena1, cref) = alloc_with_cid(arena, lits, learnt, glue, cid)
         l0 = lits.get(0) ?? 0
         l1 = lits.get(1) ?? 0
         (pool1, wofs1, wlen1, wcap1) = push_watch(pool, wofs, wlen, wcap, l0.bitwise_xor(1), l1, cref)
@@ -274,8 +315,8 @@ Core :: [].{
             header = arena.get($c) ?? 0
             size = clause_size(header)
             if header.bitwise_and(deleted_bit) == 0 {
-                l0 = arena.get($c + 2) ?? 0
-                l1 = arena.get($c + 3) ?? 0
+                l0 = arena.get($c + 3) ?? 0
+                l1 = arena.get($c + 4) ?? 0
                 (p1, wo1, wl1, wc1) = push_watch($pool, $wofs, $wlen, $wcap, l0.bitwise_xor(1), l1, $c.to_u32_wrap())
                 (p2, wo2, wl2, wc2) = push_watch(p1, wo1, wl1, wc1, l1.bitwise_xor(1), l0, $c.to_u32_wrap())
                 $pool = p2
@@ -283,7 +324,7 @@ Core :: [].{
                 $wlen = wl2
                 $wcap = wc2
             }
-            $c = $c + 2 + size
+            $c = $c + 3 + size
         }
         ($pool, $wofs, $wlen, $wcap)
     }
@@ -298,12 +339,12 @@ Core :: [].{
             header = arena.get($c) ?? 0
             size = clause_size(header)
             if header.bitwise_and(deleted_bit) == 0 {
-                l0 = arena.get($c + 2) ?? 0
-                l1 = arena.get($c + 3) ?? 0
+                l0 = arena.get($c + 3) ?? 0
+                l1 = arena.get($c + 4) ?? 0
                 if count_watch(pool, wofs, wlen, l0.bitwise_xor(1), $c.to_u32_wrap()) != 1 { $ok = Bool.False }
                 if count_watch(pool, wofs, wlen, l1.bitwise_xor(1), $c.to_u32_wrap()) != 1 { $ok = Bool.False }
             }
-            $c = $c + 2 + size
+            $c = $c + 3 + size
         }
         $ok
     }

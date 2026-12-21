@@ -43,12 +43,12 @@ Propagate :: [].{
                     $j = $j + 1
                 } else {
                     cu = c.to_u64()
-                    l0 = $arena.get(cu + 2) ?? 0
-                    l1 = $arena.get(cu + 3) ?? 0
+                    l0 = $arena.get(cu + 3) ?? 0
+                    l1 = $arena.get(cu + 4) ?? 0
                     first =
                         if l0 == false_lit {
-                            $arena = Core.put($arena, cu + 2, l1)
-                            $arena = Core.put($arena, cu + 3, false_lit)
+                            $arena = Core.put($arena, cu + 3, l1)
+                            $arena = Core.put($arena, cu + 4, false_lit)
                             l1
                         } else {
                             l0
@@ -58,14 +58,14 @@ Propagate :: [].{
                         $pool = Core.put($pool, base + 2 * $j + 1, c)
                         $j = $j + 1
                     } else {
-                        end = cu + 2 + Core.clause_size($arena.get(cu) ?? 0)
-                        var $k = cu + 4
+                        end = cu + 3 + Core.clause_size($arena.get(cu) ?? 0)
+                        var $k = cu + 5
                         while $k < end and ($value.get(($arena.get($k) ?? 0).to_u64()) ?? 0) == Model.false_val {
                             $k = $k + 1
                         }
                         if $k < end {
                             lk = $arena.get($k) ?? 0
-                            $arena = Core.put($arena, cu + 3, lk)
+                            $arena = Core.put($arena, cu + 4, lk)
                             $arena = Core.put($arena, $k, false_lit)
                             (pool1, wofs1, wlen1, wcap1) = Core.push_watch($pool, $wofs, $wlen, $wcap, lk.bitwise_xor(1), first, c)
                             $pool = pool1
@@ -118,14 +118,14 @@ Propagate :: [].{
                 var $sat = Bool.False
                 var $unassigned = 0
                 while $k < size {
-                    v = value.get((arena.get($c + 2 + $k) ?? 0).to_u64()) ?? 0
+                    v = value.get((arena.get($c + 3 + $k) ?? 0).to_u64()) ?? 0
                     if v == Model.true_val { $sat = Bool.True }
                     if v == Model.unassigned { $unassigned = $unassigned + 1 }
                     $k = $k + 1
                 }
                 if !$sat and $unassigned < 2 { $ok = Bool.False }
             }
-            $c = $c + 2 + size
+            $c = $c + 3 + size
         }
         $ok
     }

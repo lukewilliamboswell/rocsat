@@ -14,6 +14,7 @@ import Reduce
 import Simplify
 import Branch
 import Drat
+import Lrat
 import Model
 import Dimacs
 import Brute
@@ -23,7 +24,26 @@ Solver :: [].{
     new = |num_vars, proof_on| {
         st = Core.new(num_vars)
         { proof, .. } = st
-        { ..st, proof: { ..proof, on: proof_on } }
+        format = if proof_on { Drat } else { None }
+        { ..st, proof: { ..proof, format } }
+    }
+
+    new_lrat : U64, U64 -> Core.State
+    new_lrat = |num_vars, max_bytes| {
+        st = Core.new(num_vars)
+        { proof, .. } = st
+        {
+            ..st,
+            proof: {
+                ..proof,
+                format: BinaryLrat,
+                max_bytes,
+                unit_id: List.repeat(0, num_vars),
+                unit_sign: List.repeat(0, num_vars),
+                marks: List.repeat(0, num_vars),
+                epoch: 2,
+            },
+        }
     }
 
     from_cnf : Dimacs.Cnf, Bool -> Core.State
@@ -55,8 +75,37 @@ Solver :: [].{
         st0 = to_root(input)
         { arena, pool, wofs, wlen, wcap, value, level, reason, trail, trail_lim, seen, activity, heap, hpos, phase, search, stats: counters, proof } = st0
         expect search.dl == 0
-        (arena1, pool1, wofs1, wlen1, wcap1, value1, level1, reason1, trail1, bytes1, sc) =
-            add_all(arena, pool, wofs, wlen, wcap, value, level, reason, trail, proof.bytes, { trail_len: search.trail_len, qhead: search.qhead, ok: search.ok, propagations: counters.propagations, proof_on: proof.on, traced: proof.traced }, clauses)
+        (arena1, pool1, wofs1, wlen1, wcap1, value1, level1, reason1, trail1, bytes1, unit_id1, unit_sign1, marks1, deferred1, sc) =
+            add_all(
+                arena,
+                pool,
+                wofs,
+                wlen,
+                wcap,
+                value,
+                level,
+                reason,
+                trail,
+                proof.bytes,
+                proof.unit_id,
+                proof.unit_sign,
+                proof.marks,
+                proof.deferred,
+                {
+                    trail_len: search.trail_len,
+                    qhead: search.qhead,
+                    ok: search.ok,
+                    propagations: counters.propagations,
+                    format: proof.format,
+                    traced: proof.traced,
+                    max_bytes: proof.max_bytes,
+                    overflowed: proof.overflowed,
+                    next_cid: proof.next_cid,
+                    orig_done: proof.orig_done,
+                    epoch: proof.epoch,
+                },
+                clauses,
+            )
         {
             arena: arena1,
             pool: pool1,
@@ -75,15 +124,41 @@ Solver :: [].{
             phase,
             search: { ..search, trail_len: sc.trail_len, qhead: sc.qhead, ok: sc.ok },
             stats: { ..counters, propagations: sc.propagations },
-            proof: { ..proof, bytes: bytes1, traced: sc.traced },
+            proof: {
+                ..proof,
+                bytes: bytes1,
+                traced: sc.traced,
+                overflowed: sc.overflowed,
+                next_cid: sc.next_cid,
+                orig_done: sc.orig_done,
+                unit_id: unit_id1,
+                unit_sign: unit_sign1,
+                marks: marks1,
+                epoch: sc.epoch,
+                deferred: deferred1,
+            },
         }
     }
 
-    AddScalars : { trail_len : U64, qhead : U64, ok : Bool, propagations : U64, proof_on : Bool, traced : U64 }
+    AddScalars : {
+        trail_len : U64,
+        qhead : U64,
+        ok : Bool,
+        propagations : U64,
+        format : Lrat.Format,
+        traced : U64,
+        max_bytes : U64,
+        overflowed : Bool,
+        next_cid : U32,
+        orig_done : Bool,
+        epoch : U32,
+    }
 
-    add_all : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U8), AddScalars, Clauses -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U8), AddScalars)
-    add_all = |arena, pool, wofs, wlen, wcap, value, level, reason, trail, bytes, sc, clauses| {
-        proof_on = sc.proof_on
+    add_all : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U8), List(U32), List(U8), List(U32), List(Lrat.Deferred), AddScalars, Clauses -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U8), List(U32), List(U8), List(U32), List(Lrat.Deferred), AddScalars)
+    add_all = |arena, pool, wofs, wlen, wcap, value, level, reason, trail, bytes, unit_id, unit_sign, marks, deferred, sc, clauses| {
+        format = sc.format
+        drat_on = format == Drat
+        lrat_on = format == BinaryLrat
         var $arena = arena
         var $pool = pool
         var $wofs = wofs
@@ -99,6 +174,18 @@ Solver :: [].{
         var $props = sc.propagations
         var $bytes = bytes
         var $traced = sc.traced
+        var $overflowed = sc.overflowed
+        var $next_cid = sc.next_cid
+        var $orig_done = sc.orig_done
+        var $unit_id = unit_id
+        var $unit_sign = unit_sign
+        var $marks = marks
+        var $epoch = sc.epoch
+        var $deferred = deferred
+        if lrat_on and $orig_done {
+            # Static LRAT requires all original clauses before `solve` flushes deferred events.
+            $overflowed = Bool.True
+        }
         (lists, flat) = match clauses {
             Lists(given) => (given, [])
             Flat(given) => ([], given)
@@ -125,62 +212,210 @@ Solver :: [].{
                     $start = $end + 1
                     clause
                 }
+            # In BinaryLrat mode every original clause consumes a contiguous 1-based ID slot even
+            # after `$ok` becomes false, so deferred refs match `1..num_orig`.
+            var $orig_cid = 0.U32
+            if lrat_on and !$orig_done {
+                if $next_cid >= Lrat.max_cid {
+                    $overflowed = Bool.True
+                } else {
+                    $orig_cid = $next_cid
+                    $next_cid = $next_cid + 1
+                }
+            }
             if $ok {
-                match simplify($value, lits) {
-                    Skip => {}
-                    Keep(kept) => {
-                        if proof_on and kept.len() != lits.len() and !kept.is_empty() {
-                            added = Drat.add_clause($bytes, kept)
-                            $bytes = Drat.delete_clause(added, lits)
-                        }
-                        match kept {
-                            [] => {
-                                $ok = Bool.False
-                                if proof_on {
-                                    $bytes = Drat.add_empty($bytes)
+                if lrat_on {
+                    match classify_lrat($value, lits) {
+                        Skip => {}
+                        Empty(falsified) => {
+                            $ok = Bool.False
+                            if !$overflowed {
+                                if $deferred.len() >= Lrat.max_cid.to_u64() {
+                                    $overflowed = Bool.True
+                                } else if falsified.is_empty() {
+                                    $deferred = $deferred.append(EmptyOrig($orig_cid))
+                                } else if falsified.len() == 1 and lits.len() == 1 {
+                                    u = falsified.get(0) ?? 0
+                                    uid = $unit_id.get(u.shr_wrap(1).to_u64()) ?? 0
+                                    expect uid != 0
+                                    $deferred = $deferred.append(UnitClash(uid, $orig_cid))
+                                } else {
+                                    (raw_hints, marks1, epoch1) = Lrat.dedup_l0($unit_id, $marks, $epoch, falsified)
+                                    $marks = marks1
+                                    $epoch = epoch1
+                                    $deferred = $deferred.append(ClauseConflict($orig_cid, raw_hints))
                                 }
                             }
-                            [unit] => {
-                                (va, le, re, tr, tl) = Core.assign($value, $level, $reason, $trail, $trail_len, unit, Core.none, 0)
-                                (a, p, wo, wl, wc, va1, le1, re1, tr1, tl1, q, props, confl) = Propagate.propagate($arena, $pool, $wofs, $wlen, $wcap, va, le, re, tr, tl, $qhead, 0, $props)
-                                $arena = a
-                                $pool = p
-                                $wofs = wo
-                                $wlen = wl
-                                $wcap = wc
-                                $value = va1
-                                $level = le1
-                                $reason = re1
-                                $trail = tr1
-                                $trail_len = tl1
-                                $qhead = q
-                                $props = props
-                                if proof_on {
-                                    (bytes2, traced) = trace_units($bytes, $trail, $trail_len, $traced)
-                                    $bytes = bytes2
-                                    $traced = traced
+                        }
+                        Unit(unit, falsified) => {
+                            uv = unit.shr_wrap(1).to_u64()
+                            usign = unit.bitwise_and(1).to_u8_wrap()
+                            if !$overflowed {
+                                if falsified.is_empty() {
+                                    $unit_id = Lrat.set_u32($unit_id, uv, $orig_cid)
+                                    $unit_sign = Lrat.set_u8($unit_sign, uv, usign)
+                                } else if $deferred.len() >= Lrat.max_cid.to_u64() {
+                                    $overflowed = Bool.True
+                                } else {
+                                    (raw_hints, marks1, epoch1) = Lrat.dedup_l0($unit_id, $marks, $epoch, falsified)
+                                    $marks = marks1
+                                    $epoch = epoch1
+                                    k = $deferred.len().to_u32_wrap()
+                                    $deferred = $deferred.append(UnitProp(unit, $orig_cid, raw_hints))
+                                    $unit_id = Lrat.set_u32($unit_id, uv, Lrat.pending_bit.bitwise_or(k))
+                                    $unit_sign = Lrat.set_u8($unit_sign, uv, usign)
                                 }
-                                if confl != Core.none {
-                                    $ok = Bool.False
-                                    if proof_on {
-                                        $bytes = Drat.add_empty($bytes)
+                            }
+                            old_trail_len = $trail_len
+                            (va, le, re, tr, tl) = Core.assign($value, $level, $reason, $trail, $trail_len, unit, Core.none, 0)
+                            (a, p, wo, wl, wc, va1, le1, re1, tr1, tl1, q, props, confl) = Propagate.propagate($arena, $pool, $wofs, $wlen, $wcap, va, le, re, tr, tl, $qhead, 0, $props)
+                            $arena = a
+                            $pool = p
+                            $wofs = wo
+                            $wlen = wl
+                            $wcap = wc
+                            $value = va1
+                            $level = le1
+                            $reason = re1
+                            $trail = tr1
+                            $trail_len = tl1
+                            $qhead = q
+                            $props = props
+                            if !$overflowed {
+                                var $ti = old_trail_len + 1
+                                while $ti < $trail_len and !$overflowed {
+                                    if $deferred.len() >= Lrat.max_cid.to_u64() {
+                                        $overflowed = Bool.True
+                                    } else {
+                                        w = $trail.get($ti) ?? 0
+                                        wv = w.shr_wrap(1).to_u64()
+                                        r = $reason.get(wv) ?? Core.none
+                                        expect r != Core.none
+                                        rcid = Core.clause_cid($arena, r)
+                                        expect rcid != 0
+                                        (raw_hints, marks1, epoch1) = Lrat.dedup_l0_clause($unit_id, $marks, $epoch, $arena, r, w)
+                                        $marks = marks1
+                                        $epoch = epoch1
+                                        k = $deferred.len().to_u32_wrap()
+                                        $deferred = $deferred.append(UnitProp(w, rcid, raw_hints))
+                                        $unit_id = Lrat.set_u32($unit_id, wv, Lrat.pending_bit.bitwise_or(k))
+                                        $unit_sign = Lrat.set_u8($unit_sign, wv, w.bitwise_and(1).to_u8_wrap())
+                                    }
+                                    $ti = $ti + 1
+                                }
+                            }
+                            $traced = $trail_len
+                            if confl != Core.none {
+                                $ok = Bool.False
+                                if !$overflowed {
+                                    if $deferred.len() >= Lrat.max_cid.to_u64() {
+                                        $overflowed = Bool.True
+                                    } else {
+                                        ccid = Core.clause_cid($arena, confl)
+                                        expect ccid != 0
+                                        (raw_hints, marks1, epoch1) = Lrat.dedup_l0_clause($unit_id, $marks, $epoch, $arena, confl, Core.undef_lit)
+                                        $marks = marks1
+                                        $epoch = epoch1
+                                        $deferred = $deferred.append(ClauseConflict(ccid, raw_hints))
                                     }
                                 }
                             }
-                            _ => {
-                                (a, p, wo, wl, wc, _) = Core.learn($arena, $pool, $wofs, $wlen, $wcap, kept, Bool.False, 0)
-                                $arena = a
-                                $pool = p
-                                $wofs = wo
-                                $wlen = wl
-                                $wcap = wc
+                        }
+                        Clause(kept) => {
+                            (a, p, wo, wl, wc, _) = Core.learn_with_cid($arena, $pool, $wofs, $wlen, $wcap, kept, Bool.False, 0, $orig_cid)
+                            $arena = a
+                            $pool = p
+                            $wofs = wo
+                            $wlen = wl
+                            $wcap = wc
+                        }
+                    }
+                } else {
+                    match simplify($value, lits) {
+                        Skip => {}
+                        Keep(kept) => {
+                            if drat_on and kept.len() != lits.len() and !kept.is_empty() {
+                                added = Drat.add_clause($bytes, kept)
+                                $bytes = Drat.delete_clause(added, lits)
+                            }
+                            match kept {
+                                [] => {
+                                    $ok = Bool.False
+                                    if drat_on {
+                                        $bytes = Drat.add_empty($bytes)
+                                    }
+                                }
+                                [unit] => {
+                                    (va, le, re, tr, tl) = Core.assign($value, $level, $reason, $trail, $trail_len, unit, Core.none, 0)
+                                    (a, p, wo, wl, wc, va1, le1, re1, tr1, tl1, q, props, confl) = Propagate.propagate($arena, $pool, $wofs, $wlen, $wcap, va, le, re, tr, tl, $qhead, 0, $props)
+                                    $arena = a
+                                    $pool = p
+                                    $wofs = wo
+                                    $wlen = wl
+                                    $wcap = wc
+                                    $value = va1
+                                    $level = le1
+                                    $reason = re1
+                                    $trail = tr1
+                                    $trail_len = tl1
+                                    $qhead = q
+                                    $props = props
+                                    if drat_on {
+                                        (bytes2, traced) = trace_units($bytes, $trail, $trail_len, $traced)
+                                        $bytes = bytes2
+                                        $traced = traced
+                                    }
+                                    if confl != Core.none {
+                                        $ok = Bool.False
+                                        if drat_on {
+                                            $bytes = Drat.add_empty($bytes)
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    (a, p, wo, wl, wc, _) = Core.learn($arena, $pool, $wofs, $wlen, $wcap, kept, Bool.False, 0)
+                                    $arena = a
+                                    $pool = p
+                                    $wofs = wo
+                                    $wlen = wl
+                                    $wcap = wc
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        ($arena, $pool, $wofs, $wlen, $wcap, $value, $level, $reason, $trail, $bytes, { trail_len: $trail_len, qhead: $qhead, ok: $ok, propagations: $props, proof_on, traced: $traced })
+        ($arena, $pool, $wofs, $wlen, $wcap, $value, $level, $reason, $trail, $bytes, $unit_id, $unit_sign, $marks, $deferred, { trail_len: $trail_len, qhead: $qhead, ok: $ok, propagations: $props, format, traced: $traced, max_bytes: sc.max_bytes, overflowed: $overflowed, next_cid: $next_cid, orig_done: $orig_done, epoch: $epoch })
+    }
+
+    # Classifies an original clause at level 0 for Binary LRAT ingestion without dropping false
+    # literals from clauses of size >= 2, preserving `cid` for later `Simplify.simplify` trimming.
+    classify_lrat : List(U8), List(U32) -> [Skip, Empty(List(U32)), Unit(U32, List(U32)), Clause(List(U32))]
+    classify_lrat = |value, lits| {
+        sorted = lits.sort()
+        var $unassigned = []
+        var $falsified = []
+        var $prev = Core.undef_lit
+        for q in sorted {
+            val = value.get(q.to_u64()) ?? 0
+            if q == $prev.bitwise_xor(1) or val == Model.true_val {
+                return Skip
+            }
+            if q != $prev {
+                if val == Model.unassigned {
+                    $unassigned = $unassigned.append(q)
+                } else {
+                    $falsified = $falsified.append(q)
+                }
+            }
+            $prev = q
+        }
+        match $unassigned {
+            [] => Empty($falsified)
+            [u] => Unit(u, $falsified)
+            _ => Clause($unassigned.concat($falsified))
+        }
     }
 
     # The clause as it stands at level 0: sorted, without duplicates and false literals;
@@ -215,6 +450,47 @@ Solver :: [].{
         ($bytes, trail_len)
     }
 
+    # Emits Binary LRAT unit clauses for newly propagated level-0 trail literals from `traced` on.
+    # Learnt units and original units already carry a non-zero `unit_id[v]` and are skipped.
+    trace_lrat_units : List(U8), U64, Bool, U32, List(U32), List(U8), List(U32), U32, List(U32), List(U32), List(U32), U64, U64 -> (List(U8), Bool, U32, List(U32), List(U8), List(U32), U32, U64)
+    trace_lrat_units = |bytes, max_bytes, overflowed, next_cid, unit_id, unit_sign, marks, epoch, arena, reason, trail, trail_len, traced| {
+        if overflowed {
+            return (bytes, Bool.True, next_cid, unit_id, unit_sign, marks, epoch, trail_len)
+        }
+        var $bytes = bytes
+        var $overflowed = overflowed
+        var $next_cid = next_cid
+        var $unit_id = unit_id
+        var $unit_sign = unit_sign
+        var $marks = marks
+        var $epoch = epoch
+        var $i = traced
+        while $i < trail_len and !$overflowed {
+            lit = trail.get($i) ?? 0
+            v = lit.shr_wrap(1).to_u64()
+            if ($unit_id.get(v) ?? 0) == 0 {
+                r = reason.get(v) ?? Core.none
+                expect r != Core.none
+                rcid = Core.clause_cid(arena, r)
+                expect rcid != 0
+                (raw_hints, marks1, epoch1) = Lrat.dedup_l0_clause($unit_id, $marks, $epoch, arena, r, lit)
+                $marks = marks1
+                $epoch = epoch1
+                uid = $next_cid
+                (b, ov) = Lrat.emit_add($bytes, max_bytes, $overflowed, uid, [lit], raw_hints.append(rcid))
+                $bytes = b
+                $overflowed = ov
+                if !ov {
+                    $next_cid = $next_cid + 1
+                    $unit_id = Lrat.set_u32($unit_id, v, uid)
+                    $unit_sign = Lrat.set_u8($unit_sign, v, lit.bitwise_and(1).to_u8_wrap())
+                }
+            }
+            $i = $i + 1
+        }
+        ($bytes, $overflowed, $next_cid, $unit_id, $unit_sign, $marks, $epoch, trail_len)
+    }
+
     no_limit : U64
     no_limit = U64.highest
 
@@ -234,11 +510,68 @@ Solver :: [].{
     solve = |input, assumptions, prefer, max_conflicts| {
         rooted = to_root(input)
         { arena, pool, wofs, wlen, wcap, value, level, reason, trail, trail_lim: old_trail_lim, seen, activity, heap, hpos, phase, search, stats: counters, proof } = rooted
+        (bytes0, overflowed0, next_cid0, unit_id0, orig_done0, deferred0) =
+            if proof.format == BinaryLrat and !proof.orig_done {
+                (b, ov, nc, uid) = Lrat.flush_deferred(proof.bytes, proof.max_bytes, proof.overflowed, proof.next_cid, proof.unit_id, proof.deferred)
+                (b, ov, nc, uid, Bool.True, [])
+            } else {
+                (proof.bytes, proof.overflowed, proof.next_cid, proof.unit_id, proof.orig_done, proof.deferred)
+            }
         levels = assumptions.concat(prefer)
         needed_levels = level.len() + levels.len()
         trail_lim = if old_trail_lim.len() < needed_levels { old_trail_lim.concat(List.repeat(0, needed_levels - old_trail_lim.len())) } else { old_trail_lim }
-        (arena1, pool1, wofs1, wlen1, wcap1, value1, level1, reason1, trail1, trail_lim1, seen1, activity1, heap1, hpos1, phase1, bytes1, sc, status, final) =
-            search_loop(arena, pool, wofs, wlen, wcap, value, level, reason, trail, trail_lim, seen, activity, heap, hpos, phase, proof.bytes, { trail_len: search.trail_len, dl: search.dl, qhead: search.qhead, heap_len: search.heap_len, var_inc: search.var_inc, simplified: search.simplified, ok: search.ok, conflicts: counters.conflicts, decisions: counters.decisions, propagations: counters.propagations, restarts: counters.restarts, reductions: counters.reductions, collections: counters.collections, simplifications: counters.simplifications, simplified_clauses: counters.simplified_clauses, simplified_literals: counters.simplified_literals, deleted_clauses: counters.deleted_clauses, learnt_literals_before: counters.learnt_literals_before, learnt_literals_after: counters.learnt_literals_after, proof_on: proof.on, traced: proof.traced }, levels, assumptions.len(), counters.conflicts.plus_saturated(max_conflicts))
+        (arena1, pool1, wofs1, wlen1, wcap1, value1, level1, reason1, trail1, trail_lim1, seen1, activity1, heap1, hpos1, phase1, bytes1, unit_id1, unit_sign1, marks1, sc, status, final) =
+            search_loop(
+                arena,
+                pool,
+                wofs,
+                wlen,
+                wcap,
+                value,
+                level,
+                reason,
+                trail,
+                trail_lim,
+                seen,
+                activity,
+                heap,
+                hpos,
+                phase,
+                bytes0,
+                unit_id0,
+                proof.unit_sign,
+                proof.marks,
+                {
+                    trail_len: search.trail_len,
+                    dl: search.dl,
+                    qhead: search.qhead,
+                    heap_len: search.heap_len,
+                    var_inc: search.var_inc,
+                    simplified: search.simplified,
+                    ok: search.ok,
+                    conflicts: counters.conflicts,
+                    decisions: counters.decisions,
+                    propagations: counters.propagations,
+                    restarts: counters.restarts,
+                    reductions: counters.reductions,
+                    collections: counters.collections,
+                    simplifications: counters.simplifications,
+                    simplified_clauses: counters.simplified_clauses,
+                    simplified_literals: counters.simplified_literals,
+                    deleted_clauses: counters.deleted_clauses,
+                    learnt_literals_before: counters.learnt_literals_before,
+                    learnt_literals_after: counters.learnt_literals_after,
+                    format: proof.format,
+                    traced: proof.traced,
+                    max_bytes: proof.max_bytes,
+                    overflowed: overflowed0,
+                    next_cid: next_cid0,
+                    epoch: proof.epoch,
+                },
+                levels,
+                assumptions.len(),
+                counters.conflicts.plus_saturated(max_conflicts),
+            )
         st = {
             arena: arena1,
             pool: pool1,
@@ -257,13 +590,51 @@ Solver :: [].{
             phase: phase1,
             search: { trail_len: sc.trail_len, dl: sc.dl, qhead: sc.qhead, heap_len: sc.heap_len, var_inc: sc.var_inc, simplified: sc.simplified, ok: sc.ok },
             stats: { conflicts: sc.conflicts, decisions: sc.decisions, propagations: sc.propagations, restarts: sc.restarts, reductions: sc.reductions, collections: sc.collections, simplifications: sc.simplifications, simplified_clauses: sc.simplified_clauses, simplified_literals: sc.simplified_literals, deleted_clauses: sc.deleted_clauses, learnt_literals_before: sc.learnt_literals_before, learnt_literals_after: sc.learnt_literals_after },
-            proof: { ..proof, bytes: bytes1, traced: sc.traced },
+            proof: {
+                ..proof,
+                bytes: bytes1,
+                traced: sc.traced,
+                overflowed: sc.overflowed,
+                next_cid: sc.next_cid,
+                orig_done: orig_done0,
+                unit_id: unit_id1,
+                unit_sign: unit_sign1,
+                marks: marks1,
+                epoch: sc.epoch,
+                deferred: deferred0,
+            },
         }
         spent = { conflicts: sc.conflicts - counters.conflicts, decisions: sc.decisions - counters.decisions, propagations: sc.propagations - counters.propagations, restarts: sc.restarts - counters.restarts, reductions: sc.reductions - counters.reductions, collections: sc.collections - counters.collections, simplifications: sc.simplifications - counters.simplifications, simplified_clauses: sc.simplified_clauses - counters.simplified_clauses, simplified_literals: sc.simplified_literals - counters.simplified_literals, deleted_clauses: sc.deleted_clauses - counters.deleted_clauses, learnt_literals_before: sc.learnt_literals_before - counters.learnt_literals_before, learnt_literals_after: sc.learnt_literals_after - counters.learnt_literals_after }
         (st, status, final, spent)
     }
 
-    SearchScalars : { trail_len : U64, dl : U64, qhead : U64, heap_len : U64, var_inc : F64, simplified : U64, ok : Bool, conflicts : U64, decisions : U64, propagations : U64, restarts : U64, reductions : U64, collections : U64, simplifications : U64, simplified_clauses : U64, simplified_literals : U64, deleted_clauses : U64, learnt_literals_before : U64, learnt_literals_after : U64, proof_on : Bool, traced : U64 }
+    SearchScalars : {
+        trail_len : U64,
+        dl : U64,
+        qhead : U64,
+        heap_len : U64,
+        var_inc : F64,
+        simplified : U64,
+        ok : Bool,
+        conflicts : U64,
+        decisions : U64,
+        propagations : U64,
+        restarts : U64,
+        reductions : U64,
+        collections : U64,
+        simplifications : U64,
+        simplified_clauses : U64,
+        simplified_literals : U64,
+        deleted_clauses : U64,
+        learnt_literals_before : U64,
+        learnt_literals_after : U64,
+        format : Lrat.Format,
+        traced : U64,
+        max_bytes : U64,
+        overflowed : Bool,
+        next_cid : U32,
+        epoch : U32,
+    }
 
     restart_first : U64
     restart_first = 1000
@@ -273,10 +644,13 @@ Solver :: [].{
     # skipped when already assigned. The conflict limit `stop_at` is an absolute conflict count,
     # tested before every propagation: the loop ends right after the conflict that reaches it has
     # been learned from, and the search then returns to the root as a restart does.
-    search_loop : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U32), List(U8), List(F64), List(U32), List(U32), List(U8), List(U8), SearchScalars, List(U32), U64, U64 -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U32), List(U8), List(F64), List(U32), List(U32), List(U8), List(U8), SearchScalars, [Sat, Unsat, Unknown], List(U32))
-    search_loop = |arena, pool, wofs, wlen, wcap, value, level, reason, trail, trail_lim, seen, activity, heap, hpos, phase, bytes, sc, levels, hard, stop_at| {
+    search_loop : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U32), List(U8), List(F64), List(U32), List(U32), List(U8), List(U8), List(U32), List(U8), List(U32), SearchScalars, List(U32), U64, U64 -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), List(U32), List(U32), List(U8), List(F64), List(U32), List(U32), List(U8), List(U8), List(U32), List(U8), List(U32), SearchScalars, [Sat, Unsat, Unknown], List(U32))
+    search_loop = |arena, pool, wofs, wlen, wcap, value, level, reason, trail, trail_lim, seen, activity, heap, hpos, phase, bytes, unit_id, unit_sign, marks, sc, levels, hard, stop_at| {
         num_vars = level.len()
-        proof_on = sc.proof_on
+        format = sc.format
+        drat_on = format == Drat
+        lrat_on = format == BinaryLrat
+        max_bytes = sc.max_bytes
         var $arena = arena
         var $pool = pool
         var $wofs = wofs
@@ -317,6 +691,12 @@ Solver :: [].{
         var $restart_limit = restart_first * luby(2, sc.restarts)
         var $bytes = bytes
         var $traced = sc.traced
+        var $overflowed = sc.overflowed
+        var $next_cid = sc.next_cid
+        var $unit_id = unit_id
+        var $unit_sign = unit_sign
+        var $marks = marks
+        var $epoch = sc.epoch
         var $final = []
         var $status = if sc.ok { Unknown } else { Unsat }
         while $status == Unknown and $conflicts < stop_at {
@@ -339,13 +719,37 @@ Solver :: [].{
                 $restart_conflicts = $restart_conflicts + 1
                 if $dl == 0 {
                     $ok = Bool.False
-                    if proof_on {
+                    if drat_on {
                         $bytes = Drat.add_empty($bytes)
+                    } else if lrat_on and !$overflowed {
+                        (b0, ov0, nc0, uid0, us0, m0, ep0, trc0) = trace_lrat_units($bytes, max_bytes, $overflowed, $next_cid, $unit_id, $unit_sign, $marks, $epoch, $arena, $reason, $trail, $trail_len, $traced)
+                        $bytes = b0
+                        $overflowed = ov0
+                        $next_cid = nc0
+                        $unit_id = uid0
+                        $unit_sign = us0
+                        $marks = m0
+                        $epoch = ep0
+                        $traced = trc0
+                        if !$overflowed {
+                            ccid = Core.clause_cid($arena, confl)
+                            expect ccid != 0
+                            (raw_hints, m1, ep1) = Lrat.dedup_l0_clause($unit_id, $marks, $epoch, $arena, confl, Core.undef_lit)
+                            $marks = m1
+                            $epoch = ep1
+                            (b1, ov1) = Lrat.emit_add($bytes, max_bytes, $overflowed, $next_cid, [], raw_hints.append(ccid))
+                            $bytes = b1
+                            $overflowed = ov1
+                            if !ov1 { $next_cid = $next_cid + 1 }
+                        }
                     }
                     $status = Unsat
                 } else {
-                    (seen1, learnt, bt, touched, used_clauses, before, glue) = Analyze.analyze($arena, $trail, $trail_len, $trail_lim, $level, $reason, $seen, dl, confl)
+                    (seen1, learnt, bt, touched, used_clauses, before, glue, marks1, epoch1, hints) =
+                        Analyze.analyze_with_lrat($arena, $trail, $trail_len, $trail_lim, $level, $reason, $seen, dl, confl, lrat_on and !$overflowed, $unit_id, $marks, $epoch)
                     $seen = seen1
+                    $marks = marks1
+                    $epoch = epoch1
                     $arena = Core.mark_used_all($arena, used_clauses)
                     $learnt_literals_before = $learnt_literals_before + before
                     $learnt_literals_after = $learnt_literals_after + learnt.len()
@@ -365,11 +769,26 @@ Solver :: [].{
                     $hpos = hpos3
                     $phase = phase3
                     $heap_len = heap_len3
-                    if proof_on {
+                    var $learnt_cid = 0.U32
+                    if drat_on {
                         $bytes = Drat.add_clause($bytes, learnt)
+                    } else if lrat_on and !$overflowed {
+                        cid = $next_cid
+                        (b, ov) = Lrat.emit_add($bytes, max_bytes, $overflowed, cid, learnt, hints)
+                        $bytes = b
+                        $overflowed = ov
+                        if !ov {
+                            $next_cid = $next_cid + 1
+                            $learnt_cid = cid
+                        }
                     }
                     asserting = learnt.get(0) ?? 0
                     if learnt.len() == 1 {
+                        if lrat_on and !$overflowed {
+                            av = asserting.shr_wrap(1).to_u64()
+                            $unit_id = Lrat.set_u32($unit_id, av, $learnt_cid)
+                            $unit_sign = Lrat.set_u8($unit_sign, av, asserting.bitwise_and(1).to_u8_wrap())
+                        }
                         (va3, le3, re3, tr3, tl3) = Core.assign($value, $level, $reason, $trail, $trail_len, asserting, Core.none, 0)
                         $value = va3
                         $level = le3
@@ -377,7 +796,7 @@ Solver :: [].{
                         $trail = tr3
                         $trail_len = tl3
                     } else {
-                        (a4, p4, wo4, wl4, wc4, cref) = Core.learn($arena, $pool, $wofs, $wlen, $wcap, learnt, Bool.True, glue)
+                        (a4, p4, wo4, wl4, wc4, cref) = Core.learn_with_cid($arena, $pool, $wofs, $wlen, $wcap, learnt, Bool.True, glue, $learnt_cid)
                         $arena = a4
                         $pool = p4
                         $wofs = wo4
@@ -410,13 +829,25 @@ Solver :: [].{
                     $restart_limit = restart_first * luby(2, $restarts)
                     expect Branch.consistent($activity, $heap, $hpos, $heap_len)
                 } else {
-                    if $dl == 0 and proof_on {
-                        (bytes2, traced) = trace_units($bytes, $trail, $trail_len, $traced)
-                        $bytes = bytes2
-                        $traced = traced
+                    if $dl == 0 {
+                        if drat_on {
+                            (bytes2, traced) = trace_units($bytes, $trail, $trail_len, $traced)
+                            $bytes = bytes2
+                            $traced = traced
+                        } else if lrat_on {
+                            (b2, ov2, nc2, uid2, us2, m2, ep2, trc2) = trace_lrat_units($bytes, max_bytes, $overflowed, $next_cid, $unit_id, $unit_sign, $marks, $epoch, $arena, $reason, $trail, $trail_len, $traced)
+                            $bytes = b2
+                            $overflowed = ov2
+                            $next_cid = nc2
+                            $unit_id = uid2
+                            $unit_sign = us2
+                            $marks = m2
+                            $epoch = ep2
+                            $traced = trc2
+                        }
                     }
                     due_simplify = $dl == 0 and $trail_len > $simplified
-                    (a5, p5, wo5, wl5, wc5, reason5, bytes5, removed, trimmed, live5, simplified5) = Simplify.maybe($arena, $pool, $wofs, $wlen, $wcap, $value, $reason, $trail, $trail_len, $bytes, proof_on, due_simplify, $live_learnts)
+                    (a5, p5, wo5, wl5, wc5, reason5, bytes5, ov5, nc5, m5, ep5, removed, trimmed, live5, simplified5) = Simplify.maybe($arena, $pool, $wofs, $wlen, $wcap, $value, $reason, $trail, $trail_len, $bytes, format, max_bytes, $overflowed, $next_cid, $unit_id, $marks, $epoch, due_simplify, $live_learnts)
                     $arena = a5
                     $pool = p5
                     $wofs = wo5
@@ -424,6 +855,10 @@ Solver :: [].{
                     $wcap = wc5
                     $reason = reason5
                     $bytes = bytes5
+                    $overflowed = ov5
+                    $next_cid = nc5
+                    $marks = m5
+                    $epoch = ep5
                     $live_learnts = live5
                     if due_simplify {
                         $simplified = $trail_len
@@ -432,7 +867,7 @@ Solver :: [].{
                         $simplified_literals = $simplified_literals + trimmed
                     }
                     due_reduce = $conflicts >= $next_reduce
-                    (a6, p6, wo6, wl6, wc6, reason6, bytes6, deleted, live6, collected) = Reduce.maybe($arena, $pool, $wofs, $wlen, $wcap, $value, $reason, $bytes, proof_on, due_reduce, $live_learnts)
+                    (a6, p6, wo6, wl6, wc6, reason6, bytes6, ov6, deleted, live6, collected) = Reduce.maybe($arena, $pool, $wofs, $wlen, $wcap, $value, $reason, $bytes, format, max_bytes, $overflowed, due_reduce, $live_learnts)
                     $arena = a6
                     $pool = p6
                     $wofs = wo6
@@ -440,6 +875,7 @@ Solver :: [].{
                     $wcap = wc6
                     $reason = reason6
                     $bytes = bytes6
+                    $overflowed = ov6
                     $live_learnts = live6
                     if due_reduce {
                         $reductions = $reductions + 1
@@ -507,8 +943,8 @@ Solver :: [].{
             $phase = phase3
             $heap_len = heap_len3
         }
-        scalars = { trail_len: $trail_len, dl: $dl, qhead: $qhead, heap_len: $heap_len, var_inc: $var_inc, simplified: $simplified, ok: $ok, conflicts: $conflicts, decisions: $decisions, propagations: $props, restarts: $restarts, reductions: $reductions, collections: $collections, simplifications: $simplifications, simplified_clauses: $simplified_clauses, simplified_literals: $simplified_literals, deleted_clauses: $deleted_clauses, learnt_literals_before: $learnt_literals_before, learnt_literals_after: $learnt_literals_after, proof_on, traced: $traced }
-        ($arena, $pool, $wofs, $wlen, $wcap, $value, $level, $reason, $trail, $trail_lim, $seen, $activity, $heap, $hpos, $phase, $bytes, scalars, $status, $final)
+        scalars = { trail_len: $trail_len, dl: $dl, qhead: $qhead, heap_len: $heap_len, var_inc: $var_inc, simplified: $simplified, ok: $ok, conflicts: $conflicts, decisions: $decisions, propagations: $props, restarts: $restarts, reductions: $reductions, collections: $collections, simplifications: $simplifications, simplified_clauses: $simplified_clauses, simplified_literals: $simplified_literals, deleted_clauses: $deleted_clauses, learnt_literals_before: $learnt_literals_before, learnt_literals_after: $learnt_literals_after, format, traced: $traced, max_bytes, overflowed: $overflowed, next_cid: $next_cid, epoch: $epoch }
+        ($arena, $pool, $wofs, $wlen, $wcap, $value, $level, $reason, $trail, $trail_lim, $seen, $activity, $heap, $hpos, $phase, $bytes, $unit_id, $unit_sign, $marks, scalars, $status, $final)
     }
 
     # `1,1,2,1,1,2,4,...` for `y = 2`.
@@ -577,7 +1013,7 @@ expect {
 # Duplicate literals, tautology, satisfied clause, falsified literals dropped.
 expect {
     st = Solver.from_cnf({ num_vars: 3, clauses: [[0], [2, 3, 4], [1, 2, 2, 4], [1, 4], [4, 4]] }, Bool.False)
-    st.search.ok and Solver.trail_of(st) == [0, 4] and st.arena.len() == 1 + 4 and (st.arena.get(1) ?? 0) == 2
+    st.search.ok and Solver.trail_of(st) == [0, 4] and st.arena.len() == 1 + 5 and (st.arena.get(1) ?? 0) == 2
 }
 
 # Level-0 conflict via units and via propagation.

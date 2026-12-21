@@ -1,6 +1,7 @@
 # First-UIP conflict analysis with iterative recursive learned-clause minimisation.
 
 import Core
+import Lrat
 
 Analyze :: [].{
     # Precondition: decision level `dl` > 0 and `confl` is a clause with every literal false.
@@ -10,6 +11,24 @@ Analyze :: [].{
     # length before minimization.
     analyze : List(U32), List(U32), U64, List(U32), List(U32), List(U32), List(U8), U32, U32 -> (List(U8), List(U32), U32, List(U32), List(U32), U64, U32)
     analyze = |arena, trail, trail_len, trail_lim, level, reason, seen, dl, confl| {
+        (seen1, learnt, bt, touched, used_clauses, before, glue, _, _, _) =
+            analyze_with_lrat(arena, trail, trail_len, trail_lim, level, reason, seen, dl, confl, Bool.False, [], [], 2)
+        (seen1, learnt, bt, touched, used_clauses, before, glue)
+    }
+
+    # Same 1-UIP conflict analysis as `analyze`, and when `lrat_on` is true also returns Binary
+    # LRAT hint IDs ordered `l0_hints ++ min_hints ++ reverse(core_hints)`. `lit_redundant` stays
+    # untouched so search decisions and counters match uncertified runs bit-for-bit.
+    analyze_with_lrat : List(U32), List(U32), U64, List(U32), List(U32), List(U32), List(U8), U32, U32, Bool, List(U32), List(U32), U32 -> (List(U8), List(U32), U32, List(U32), List(U32), U64, U32, List(U32), U32, List(U32))
+    analyze_with_lrat = |arena, trail, trail_len, trail_lim, level, reason, seen, dl, confl, lrat_on, unit_id, marks, epoch| {
+        (marks0, ep) = if lrat_on { Lrat.bump_epoch(marks, epoch, 4) } else { (marks, epoch) }
+        l0_epoch = ep
+        kept_epoch = ep + 1
+        min_epoch = ep + 2
+        in_stack_epoch = ep + 3
+        var $marks = marks0
+        var $l0_hints = []
+        var $core_hints = []
         var $seen = seen
         var $learnt = [0]
         var $to_clear = []
@@ -23,14 +42,26 @@ Analyze :: [].{
         while $go {
             expect $c != Core.none
             cu = $c.to_u64()
+            if lrat_on {
+                cid = Core.clause_cid(arena, $c)
+                expect cid != 0
+                $core_hints = $core_hints.append(cid)
+            }
             if (arena.get(cu) ?? 0).bitwise_and(Core.learnt_bit) != 0 { $used_clauses = $used_clauses.append($c) }
-            end = cu + 2 + Core.clause_size(arena.get(cu) ?? 0)
-            var $k = if $first { cu + 2 } else { cu + 3 }
+            end = cu + 3 + Core.clause_size(arena.get(cu) ?? 0)
+            var $k = if $first { cu + 3 } else { cu + 4 }
             while $k < end {
                 q = arena.get($k) ?? 0
                 v = q.shr_wrap(1).to_u64()
                 lv = level.get(v) ?? 0
-                if ($seen.get(v) ?? 1) == 0 and lv > 0 {
+                if lv == 0 {
+                    if lrat_on and ($marks.get(v) ?? 0) != l0_epoch {
+                        uid = unit_id.get(v) ?? 0
+                        expect uid != 0
+                        $marks = Lrat.set_u32($marks, v, l0_epoch)
+                        $l0_hints = $l0_hints.append(uid)
+                    }
+                } else if ($seen.get(v) ?? 1) == 0 {
                     $seen = Core.put_u8($seen, v, 1)
                     $to_clear = $to_clear.append(v.to_u32_wrap())
                     if lv == dl {
@@ -59,7 +90,21 @@ Analyze :: [].{
         $learnt = Core.put($learnt, 0, $p.bitwise_xor(1))
         before = $learnt.len()
         touched = $to_clear
-        ($seen, $learnt, glue) = minimize(arena, trail, trail_lim, level, reason, $seen, $to_clear, $learnt)
+        ($seen, $learnt, glue, removed) = minimize_with(arena, trail, trail_lim, level, reason, $seen, $to_clear, $learnt, lrat_on)
+        (marks1, hints) =
+            if lrat_on {
+                (m1, l0_final, min_hints) = collect_min_hints(arena, level, reason, unit_id, $marks, l0_epoch, kept_epoch, min_epoch, in_stack_epoch, $learnt, removed, $l0_hints)
+                var $all = l0_final.concat(min_hints)
+                var $ri = $core_hints.len()
+                while $ri > 0 {
+                    $ri = $ri - 1
+                    $all = $all.append($core_hints.get($ri) ?? 0)
+                }
+                (m1, $all)
+            } else {
+                ($marks, [])
+            }
+        next_epoch = if lrat_on { ep + 4 } else { epoch }
         bt =
             if $learnt.len() == 1 {
                 0
@@ -74,7 +119,77 @@ Analyze :: [].{
                 level_of(level, $learnt, 1)
             }
         expect $seen.all(|s| s == 0)
-        ($seen, $learnt, bt, touched, $used_clauses, before, glue)
+        ($seen, $learnt, bt, touched, $used_clauses, before, glue, marks1, next_epoch, hints)
+    }
+
+    # Explicit-stack post-order DFS over confirmed-removed literals only. Prerequisites are emitted
+    # strictly before dependents; level-0 reasons feed `l0_hints` (deduplicated by `l0_epoch`).
+    collect_min_hints : List(U32), List(U32), List(U32), List(U32), List(U32), U32, U32, U32, U32, List(U32), List(U32), List(U32) -> (List(U32), List(U32), List(U32))
+    collect_min_hints = |arena, level, reason, unit_id, marks, l0_epoch, kept_epoch, min_epoch, in_stack_epoch, kept, removed, l0_hints| {
+        if removed.is_empty() {
+            return (marks, l0_hints, [])
+        }
+        var $marks = marks
+        var $l0 = l0_hints
+        var $min_hints = []
+        for q in kept {
+            $marks = Lrat.set_u32($marks, q.shr_wrap(1).to_u64(), kept_epoch)
+        }
+        var $stack = []
+        for root in removed {
+            rv = root.shr_wrap(1).to_u64()
+            if ($marks.get(rv) ?? 0) != kept_epoch and ($marks.get(rv) ?? 0) != min_epoch {
+                $stack = $stack.append(rv.to_u32_wrap())
+                while !$stack.is_empty() {
+                    last = $stack.len() - 1
+                    entry = $stack.get(last) ?? 0
+                    $stack = $stack.drop_last(1)
+                    if entry.bitwise_and(Lrat.pending_bit) != 0 {
+                        v = entry.bitwise_and(Lrat.max_cid).to_u64()
+                        if ($marks.get(v) ?? 0) != min_epoch {
+                            $marks = Lrat.set_u32($marks, v, min_epoch)
+                            r = reason.get(v) ?? Core.none
+                            expect r != Core.none
+                            cid = Core.clause_cid(arena, r)
+                            expect cid != 0
+                            $min_hints = $min_hints.append(cid)
+                        }
+                    } else {
+                        v = entry.to_u64()
+                        state = $marks.get(v) ?? 0
+                        if state != kept_epoch and state != min_epoch and state != in_stack_epoch {
+                            $marks = Lrat.set_u32($marks, v, in_stack_epoch)
+                            $stack = $stack.append(entry.bitwise_or(Lrat.pending_bit))
+                            r = reason.get(v) ?? Core.none
+                            expect r != Core.none
+                            ru = r.to_u64()
+                            end = ru + 3 + Core.clause_size(arena.get(ru) ?? 0)
+                            var $k = ru + 4
+                            while $k < end {
+                                q = arena.get($k) ?? 0
+                                qv = q.shr_wrap(1).to_u64()
+                                qlv = level.get(qv) ?? 0
+                                if qlv == 0 {
+                                    if ($marks.get(qv) ?? 0) != l0_epoch {
+                                        uid = unit_id.get(qv) ?? 0
+                                        expect uid != 0
+                                        $marks = Lrat.set_u32($marks, qv, l0_epoch)
+                                        $l0 = $l0.append(uid)
+                                    }
+                                } else {
+                                    qstate = $marks.get(qv) ?? 0
+                                    if qstate != kept_epoch and qstate != min_epoch and qstate != in_stack_epoch {
+                                        $stack = $stack.append(qv.to_u32_wrap())
+                                    }
+                                }
+                                $k = $k + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ($marks, $l0, $min_hints)
     }
 
     # Derives the final conflict from a true literal that contradicts the next assumption. The
@@ -98,8 +213,8 @@ Analyze :: [].{
                         $out = $out.append(q.bitwise_xor(1))
                     } else {
                         cu = c.to_u64()
-                        end = cu + 2 + Core.clause_size(arena.get(cu) ?? 0)
-                        var $k = cu + 3
+                        end = cu + 3 + Core.clause_size(arena.get(cu) ?? 0)
+                        var $k = cu + 4
                         while $k < end {
                             r = arena.get($k) ?? 0
                             rv = r.shr_wrap(1).to_u64()
@@ -124,8 +239,15 @@ Analyze :: [].{
     # decision variable, yielding exact LBD without another state list.
     minimize : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32) -> (List(U8), List(U32), U32)
     minimize = |arena, trail, trail_lim, level, reason, seen, source_clear, learnt| {
+        (seen1, kept, glue, _) = minimize_with(arena, trail, trail_lim, level, reason, seen, source_clear, learnt, Bool.False)
+        (seen1, kept, glue)
+    }
+
+    minimize_with : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U32), Bool -> (List(U8), List(U32), U32, List(U32))
+    minimize_with = |arena, trail, trail_lim, level, reason, seen, source_clear, learnt, track_removed| {
         var $seen = seen
         var $min_clear = []
+        var $removed = []
         var $levels = 0
         var $i = 1
         while $i < learnt.len() {
@@ -144,7 +266,11 @@ Analyze :: [].{
                 (seen1, clear1, redundant) = lit_redundant(arena, level, reason, $seen, $min_clear, q, $levels)
                 $seen = seen1
                 $min_clear = clear1
-                if !redundant { $kept = $kept.append(q) }
+                if !redundant {
+                    $kept = $kept.append(q)
+                } else if track_removed {
+                    $removed = $removed.append(q)
+                }
             }
             $i = $i + 1
         }
@@ -175,7 +301,7 @@ Analyze :: [].{
             $seen = Core.put_u8($seen, decision.shr_wrap(1).to_u64(), 0)
             $i = $i + 1
         }
-        ($seen, $kept, $glue.min(255))
+        ($seen, $kept, $glue.min(255), $removed)
     }
 
     # A candidate is redundant when the transitive closure of its reason contains only source
@@ -194,8 +320,8 @@ Analyze :: [].{
             c = reason.get(p.shr_wrap(1).to_u64()) ?? Core.none
             expect c != Core.none
             cu = c.to_u64()
-            end = cu + 2 + Core.clause_size(arena.get(cu) ?? 0)
-            var $k = cu + 3
+            end = cu + 3 + Core.clause_size(arena.get(cu) ?? 0)
+            var $k = cu + 4
             while $k < end and $redundant {
                 q = arena.get($k) ?? 0
                 v = q.shr_wrap(1).to_u64()

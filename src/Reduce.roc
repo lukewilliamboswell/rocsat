@@ -3,6 +3,7 @@
 
 import Core
 import Drat
+import Lrat
 import Model
 
 Reduce :: [].{
@@ -17,7 +18,7 @@ Reduce :: [].{
         var $c = 1
         while $c < arena.len() {
             header = arena.get($c) ?? 0
-            words = 2 + Core.clause_size(header)
+            words = 3 + Core.clause_size(header)
             if header.bitwise_and(Core.deleted_bit) != 0 {
                 $dead_words = $dead_words + words
             } else {
@@ -31,12 +32,12 @@ Reduce :: [].{
 
     # Ownership-preserving no-op boundary for the hot owner loop. Keeping the condition outside
     # this call makes the branch retain aliases of every list on this compiler.
-    maybe : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U8), Bool, Bool, U64 -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), U64, U64, U64)
-    maybe = |arena, pool, wofs, wlen, wcap, value, reason, bytes, proof_on, due, live_learnts| {
+    maybe : List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), List(U32), List(U8), Lrat.Format, U64, Bool, Bool, U64 -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), Bool, U64, U64, U64)
+    maybe = |arena, pool, wofs, wlen, wcap, value, reason, bytes, format, max_bytes, overflowed, due, live_learnts| {
         if due {
-            reduce(arena, value, reason, bytes, proof_on)
+            reduce_with(arena, value, reason, bytes, format, max_bytes, overflowed)
         } else {
-            (arena, pool, wofs, wlen, wcap, reason, bytes, 0, live_learnts, 0)
+            (arena, pool, wofs, wlen, wcap, reason, bytes, overflowed, 0, live_learnts, 0)
         }
     }
 
@@ -45,6 +46,16 @@ Reduce :: [].{
     # used glue-3..6 clauses, and any used local clause survive.
     reduce : List(U32), List(U8), List(U32), List(U8), Bool -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), U64, U64, U64)
     reduce = |arena, value, reason, bytes, proof_on| {
+        format = if proof_on { Drat } else { None }
+        (arena1, pool, wofs, wlen, wcap, reason1, bytes1, _, deleted, live, collected) =
+            reduce_with(arena, value, reason, bytes, format, 0, Bool.False)
+        (arena1, pool, wofs, wlen, wcap, reason1, bytes1, deleted, live, collected)
+    }
+
+    reduce_with : List(U32), List(U8), List(U32), List(U8), Lrat.Format, U64, Bool -> (List(U32), List(U32), List(U32), List(U32), List(U32), List(U32), List(U8), Bool, U64, U64, U64)
+    reduce_with = |arena, value, reason, bytes, format, max_bytes, overflowed| {
+        drat_on = format == Drat
+        lrat_on = format == BinaryLrat
         var $arena = arena
         var $candidates = []
         var $live_learnts = 0
@@ -64,15 +75,22 @@ Reduce :: [].{
                 }
                 $arena = Core.age_clause($arena, cref)
             }
-            $c = $c + 2 + size
+            $c = $c + 3 + size
         }
         ranked = $candidates.sort_with(|a, b| worse_first($arena, a, b))
         target = if ranked.is_empty() { 0 } else { (ranked.len() / 2).max(1) }
         var $deletions = []
+        var $del_cids = []
         var $i = 0
         while $i < target {
             cref = ranked.get($i) ?? Core.none
-            if proof_on { $deletions = Drat.delete_clause($deletions, Core.clause_lits($arena, cref)) }
+            if drat_on {
+                $deletions = Drat.delete_clause($deletions, Core.clause_lits($arena, cref))
+            } else if lrat_on and !overflowed {
+                cid = Core.clause_cid($arena, cref)
+                expect cid != 0
+                $del_cids = $del_cids.append(cid)
+            }
             $arena = Core.mark_deleted($arena, cref)
             $live_learnts = $live_learnts - 1
             $i = $i + 1
@@ -82,10 +100,17 @@ Reduce :: [].{
         collect = db.dead_words * 6 > $arena.len()
         (arena1, reason1) = if collect { compact($arena, reason, value) } else { ($arena, reason) }
         (pool, wofs, wlen, wcap) = Core.rebuild_watches(arena1, value.len())
-        bytes1 = if proof_on { bytes.concat($deletions) } else { bytes }
+        (bytes1, overflowed1) =
+            if drat_on {
+                (bytes.concat($deletions), overflowed)
+            } else if lrat_on {
+                Lrat.emit_delete(bytes, max_bytes, overflowed, $del_cids)
+            } else {
+                (bytes, overflowed)
+            }
         expect Core.watches_consistent(arena1, pool, wofs, wlen)
         expect counts(arena1).dead_words * 6 <= arena1.len()
-        (arena1, pool, wofs, wlen, wcap, reason1, bytes1, target, $live_learnts, if collect { 1 } else { 0 })
+        (arena1, pool, wofs, wlen, wcap, reason1, bytes1, overflowed1, target, $live_learnts, if collect { 1 } else { 0 })
     }
 
     # Copies live clauses and relocates every currently assigned non-unit reason. Stale reasons of
@@ -97,7 +122,7 @@ Reduce :: [].{
         var $c = 1
         while $c < arena.len() {
             header = arena.get($c) ?? 0
-            words = 2 + Core.clause_size(header)
+            words = 3 + Core.clause_size(header)
             if header.bitwise_and(Core.deleted_bit) == 0 {
                 $reloc = Core.put($reloc, $c, $fresh.len().to_u32_wrap())
                 var $k = 0
@@ -125,7 +150,7 @@ Reduce :: [].{
     locked : List(U32), List(U8), List(U32), U32 -> Bool
     locked = |arena, value, reason, cref| {
         c = cref.to_u64()
-        implied = arena.get(c + 2) ?? 0
+        implied = arena.get(c + 3) ?? 0
         (value.get(implied.to_u64()) ?? Model.unassigned) == Model.true_val
         and (reason.get(implied.shr_wrap(1).to_u64()) ?? Core.none) == cref
     }
