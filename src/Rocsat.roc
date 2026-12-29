@@ -507,7 +507,8 @@ expect {
     var $ok = Bool.True
     while $seed <= 100 {
         cnf = Brute.random_cnf($seed, 12, 4 * ($seed % 12))
-        clauses = signed_clauses(cnf).map_with_index(|clause, i| clause.take_first(1 + (i + $seed) % 3))
+        seed = $seed
+        clauses = signed_clauses(cnf).map_with_index(|clause, i| clause.take_first(1 + (i + seed) % 3))
         bulk = Rocsat.add_clauses(Rocsat.new({}), clauses)
         var $single = Ok(Rocsat.new({}))
         var $flat = []

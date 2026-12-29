@@ -10,7 +10,7 @@ import Brute
 import Rocsat
 import Incremental
 
-version = "0.1.0"
+version = "0.1.1"
 
 usage =
     \\usage: rocsat <command> [args]

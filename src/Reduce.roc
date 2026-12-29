@@ -77,7 +77,8 @@ Reduce :: [].{
             }
             $c = $c + 3 + size
         }
-        ranked = $candidates.sort_with(|a, b| worse_first($arena, a, b))
+        aged = $arena
+        ranked = $candidates.sort_with(|a, b| worse_first(aged, a, b))
         target = if ranked.is_empty() { 0 } else { (ranked.len() / 2).max(1) }
         var $deletions = []
         var $del_cids = []
