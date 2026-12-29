@@ -134,7 +134,7 @@ Add this dependency to your app header and import `sat.Rocsat`. The package uses
 `0.1.0` and works with the app's choice of platform.
 
 ```roc
-sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1-rc1/CMECwp8eauZ556wQ2X8kWwtrec1PzrFfQXrvYhYuvzkX.tar.zst",
+sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1/CMECwp8eauZ556wQ2X8kWwtrec1PzrFfQXrvYhYuvzkX.tar.zst",
 ```
 
 `Rocsat` accepts nonzero signed `I32` DIMACS literals. Variables can be introduced with
