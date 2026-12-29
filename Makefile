@@ -26,7 +26,7 @@ api-check:
 	scripts/check-api-consumer
 
 source-check: test bench-test api-check build
-	@test "$$(src/rocsat version)" = "rocsat 0.1.1"
+	@test "$$(src/rocsat version)" = "rocsat 0.1.1-rc1"
 
 regression: build
 	uv run --script bench/run.py src/rocsat $(SOLVER) bench/regression.txt --drat
