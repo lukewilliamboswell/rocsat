@@ -20,13 +20,13 @@ changes in ownership and code generation can be tested before upgrading.
 
 ## Toolchain
 
-The compiler is pinned to Roc `0.1.0_RC1` in `roc-version`. On Linux or macOS,
+The compiler is pinned to Roc `0.1.0` in `roc-version`. On Linux or macOS,
 `scripts/install-roc` downloads the matching release asset, verifies its SHA-256, and
-installs it under `~/.roc/0.1.0_RC1/`. Set `ROC_BIN` to use an existing installation.
-On Apple Silicon, for example, run `ROC_BIN=~/roc-macos_apple_silicon-0.1.0_RC1/roc make source-check`.
+installs it under `~/.roc/0.1.0/`. Set `ROC_BIN` to use an existing installation.
+On Apple Silicon, for example, run `ROC_BIN=~/roc-macos_apple_silicon-0.1.0/roc make source-check`.
 If installing manually, extract the whole release archive so the bundled macOS linker can find
 `darwin/usr/lib/libSystem.tbd` beside the executable.
-[Roc 0.1.0_RC1 release](https://github.com/roc-lang/roc/releases/tag/0.1.0_RC1)
+[Roc 0.1.0 release](https://github.com/roc-lang/roc/releases/tag/0.1.0)
 
 For the test harness, install `git`, `make`, `gcc`, `curl`, `tar`, and
 [`uv`](https://docs.astral.sh/uv/getting-started/installation/). On macOS, the Xcode command-line
@@ -68,8 +68,9 @@ src/rocsat solve /tmp/unsat.cnf /tmp/unsat.drat
     make api-check     # build and run examples/api-consumer.roc as a separate application
     make source-check  # CI gate: source tests, harness tests, API consumer, build, version
     make check         # source/API tests, DRAT and incremental regression, 30 s CLI fuzz
-    make fuzz-check    # run the declared roc-fuzz examples and allocation budgets
-    make fuzz-run      # explore each roc-fuzz target for FUZZ_SECONDS (default 30)
+    make fuzz-check    # run the declared roc-star fuzz examples and allocation budgets
+    make fuzz-run      # explore each roc-star fuzz target for FUZZ_SECONDS (default 30)
+    make bench         # measure the roc-star Bench workloads (BENCH_ARGS passes options)
     make canary        # timing canary: ns/clause on a 2 M contradictory implication chain
     make perf-smoke    # 40 serial representatives, 2 s cap, JSON under bench/out/
     make perf-diverse  # 112 serial representatives, 10 s cap, JSON under bench/out/
@@ -84,14 +85,16 @@ SAT-competition `s`/`v` lines, and exits 10 (SAT) / 20 (UNSAT).
 
 ## Fuzz suites
 
-`src/fuzz.roc` groups the solver and DIMACS suites with roc-fuzz 0.7.0. The solver suite checks
+`src/fuzz.roc` groups the solver and DIMACS suites on the
+[roc-star](https://github.com/lukewilliamboswell/roc-star) platform. The solver suite checks
 batch and incremental results against brute force, including models and failed-assumption cores,
 and checks allocation growth for repeated `new_var` calls. It also checks that a conflict budget
 is never exceeded and can only stop a search, never change its answer, that preferred literals
 give the lexicographically best model, and that bulk clause addition, nested or flat, builds the
 state single additions build. The DIMACS suite covers round trips,
 arbitrary body bytes, and the parser's allocation budget for overstated clause counts.
-[roc-fuzz 0.7.0 release](https://github.com/lukewilliamboswell/roc-fuzz/releases/tag/0.7.0)
+`src/fuzz.roc` and `src/bench.roc` pin the
+[roc-star 0.12.0 release](https://github.com/lukewilliamboswell/roc-star/releases/tag/0.12.0).
 
 ```sh
 make fuzz-build
@@ -100,16 +103,38 @@ make fuzz-build
 ```
 
 The suites run on Apple Silicon macOS and Linux x86-64. The runner keeps corpora and reports
-under `.roc-fuzz/` by default. Use the same target name with `show` and `replay` to inspect or
+under `.roc-star/` by default. Use the same target name with `show` and `replay` to inspect or
 rerun a saved input. The existing `make fuzz` also checks against PySAT and verifies DRAT proofs.
+
+## Bench workloads
+
+`src/bench.roc` measures the solver with roc-star's `bench` command. Each sized workload solves
+one formula family at several sizes, chosen so that the expected growth is known: implication
+chains and single-sign clauses are linear, adder and comparator miters are quadratic because
+the number of decisions is, and pigeonhole, multiplier miters, semiprime factoring and random
+3-SAT at or above the threshold grow exponentially. Other workloads cover the DIMACS parser, clause-by-clause and
+assumption-based incremental use, `new_var`, and DRAT proof output; scenarios parse and solve
+CNF files from `tests/edge`. `src/Families.roc` holds the generators; `roc test src/bench.roc`
+runs their tests.
+
+```sh
+make bench                                   # every workload; report under .roc-star/bench
+make bench BENCH_ARGS="'pigeonhole n+1 into n (UNSAT)' --agent"
+.roc-cache/rocsat-bench --list-targets       # workload names, after make bench-build
+```
+
+`bench` reports retired instructions, time and allocations per case, how each grows with the
+size, and which functions carry the growth. Compare instructions before and after a change;
+time varies with machine load. The figures describe solver work only: each `run` loads a formula
+that `setup` built into a fresh solver.
 
 ## Incremental API
 
 Add this dependency to your app header and import `sat.Rocsat`. The package uses Roc
-`0.1.0_RC1` and works with the app's choice of platform.
+`0.1.0` and works with the app's choice of platform.
 
 ```roc
-sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst",
+sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.1.1-rc1/CMECwp8eauZ556wQ2X8kWwtrec1PzrFfQXrvYhYuvzkX.tar.zst",
 ```
 
 `Rocsat` accepts nonzero signed `I32` DIMACS literals. Variables can be introduced with

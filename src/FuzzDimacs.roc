@@ -1,9 +1,10 @@
-import fuzz.Fuzz
+import star.Fuzz
+import star.Star
 import Dimacs
 import Rocsat
 
 FuzzDimacs :: [].{
-    suite = Fuzz.suite([roundtrip, malformed, header_budget])
+    suite = Star.suite([roundtrip, malformed, header_budget])
 
     roundtrip = Fuzz.target_with({
         name: "dimacs-roundtrip",
@@ -59,7 +60,7 @@ FuzzDimacs :: [].{
         test!: |declared| {
             if declared > 1000000 { return Fuzz.reject }
             bytes = "p cnf 1 ${declared.to_str()}\n1 0\n".to_utf8()
-            measured = Fuzz.measure!("parse", || Dimacs.parse(bytes))
+            measured = Star.measure!("parse", || Dimacs.parse(bytes))
             if measured.value != Ok({ num_vars: 1, clauses: [[0]] }) {
                 crash "declared count changed the parsed clauses"
             }
